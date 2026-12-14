@@ -16,14 +16,11 @@ import {
 	estimateTokens,
 	extractContextKeywords,
 	finalizeSession,
-	formatStatsSummary,
 	getCompressionLevel,
 	getConcisenessDirective,
-	getErrorSummary,
 	getMemoryStats,
 	getOutputBudget,
 	getSessionTracker,
-	getStatsSummary,
 	hasErrors,
 	indexDirectory,
 	loadConfig,
@@ -56,8 +53,11 @@ import {
 	writeSessionStartFileAsync,
 	writeSessionState,
 } from "@mrgray17/opentoken-core";
+import type { Plugin as PluginV2 } from "@opencode/plugin";
 import type { Plugin } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
+import { healthToolOutput, statsToolOutput } from "./diagnostics";
+import { setupV2 } from "./v2";
 
 // ─── OPENTOKEN TYPES (OpenCode-specific, not in core) ───
 
@@ -84,31 +84,6 @@ interface ToolOutputAfter {
 	title?: string;
 	output?: string;
 	metadata?: unknown;
-}
-
-// ─── HELPERS (shared by diagnostics) ───
-
-function formatStatTokens(n: number): string {
-	if (n < 1000) return `${n}`;
-	if (n < 1000000) return `${(n / 1000).toFixed(1)}K`;
-	return `${(n / 1000000).toFixed(1)}M`;
-}
-
-function computePerStageSuccess(): Record<string, number> {
-	try {
-		const errors = getErrorSummary();
-		const totalStages = errors.total + 100;
-		const result: Record<string, number> = {};
-		for (const [stage, count] of Object.entries(errors.byStage)) {
-			result[stage] = Math.max(0, 1 - count / Math.max(totalStages, count));
-		}
-		if (Object.keys(result).length === 0) {
-			result.all = 1.0;
-		}
-		return result;
-	} catch {
-		return { all: 1.0 };
-	}
 }
 
 // ─── MAIN PLUGIN ───
@@ -401,15 +376,7 @@ export const OpenTokenPlugin: Plugin = async ({ directory }) => {
 				args: {},
 				async execute(_args, _context) {
 					try {
-						const session = formatStatsSummary(sessionID);
-						const allTime = formatStatsSummary();
-						const lines: string[] = [];
-						lines.push(session);
-						lines.push("");
-						lines.push("── All Time ──");
-						lines.push("");
-						lines.push(allTime);
-						return { output: lines.join("\n") };
+						return { output: statsToolOutput(sessionID) };
 					} catch (err) {
 						const msg = err instanceof Error ? err.message : String(err);
 						return { output: `Failed to get stats: ${msg}` };
@@ -422,66 +389,7 @@ export const OpenTokenPlugin: Plugin = async ({ directory }) => {
 				args: {},
 				async execute(_args, _context) {
 					try {
-						const errSummary = getErrorSummary();
-						const stats = getStatsSummary();
-						const lines: string[] = [];
-						lines.push("🌸 opentoken health check");
-						lines.push("");
-						lines.push(`  Plugin status: active`);
-						lines.push(`  Session: ${sessionID.slice(0, 8)}...`);
-						lines.push(`  Compression: ${getCompressionLevel(sessionID)}`);
-						lines.push("");
-						lines.push(`  Total errors: ${errSummary.total}`);
-						if (errSummary.total > 0) {
-							lines.push("");
-							lines.push("  Errors by stage:");
-							for (const [stage, count] of Object.entries(
-								errSummary.byStage,
-							).sort((a, b) => b[1] - a[1])) {
-								lines.push(`    ${stage}: ${count}`);
-							}
-
-							const spikeThreshold = 5;
-							if (errSummary.recent.length >= spikeThreshold) {
-								const recentCount = errSummary.recent.length;
-								lines.push("");
-								lines.push(
-									`  ⚠ Failure spike detected: ${recentCount} errors in last ~5min`,
-								);
-							}
-
-							if (errSummary.recent.length > 0) {
-								lines.push("");
-								lines.push("  Recent errors:");
-								for (const e of errSummary.recent.slice(-5)) {
-									lines.push(
-										`    [${new Date(e.ts).toLocaleTimeString()}] ${e.stage}: ${e.error.slice(0, 100)}`,
-									);
-								}
-							}
-						} else {
-							lines.push("  No errors recorded ✅");
-						}
-						lines.push("");
-						lines.push("  Compression stats:");
-						lines.push(`    Calls: ${stats.session.totalCalls}`);
-						lines.push(
-							`    Saved: ${formatStatTokens(stats.session.totalSavedTokens)} (${stats.session.avgSavedPct}%)`,
-						);
-						lines.push("");
-						lines.push("  Per-stage success (last 100 calls):");
-						const stageSuccess = computePerStageSuccess();
-						for (const [stage, rate] of Object.entries(stageSuccess).sort(
-							(a, b) => a[1] - b[1],
-						)) {
-							const icon = rate >= 0.99 ? "✅" : rate >= 0.9 ? "⚠" : "❌";
-							lines.push(`    ${icon} ${stage}: ${(rate * 100).toFixed(0)}%`);
-						}
-						lines.push("");
-						lines.push(
-							`  Config: metrics=${config.enableMetrics}, symbols=${config.enableSymbolIndex}, history=${config.enableHistoryCompression}`,
-						);
-						return { output: lines.join("\n") };
+						return { output: healthToolOutput(sessionID) };
 					} catch (err) {
 						const msg = err instanceof Error ? err.message : String(err);
 						return { output: `Health check failed: ${msg}` };
@@ -583,4 +491,25 @@ export const OpenTokenPlugin: Plugin = async ({ directory }) => {
 	};
 };
 
-export default OpenTokenPlugin;
+// ─── ENTRYPOINTS ───
+//
+// OpenCode V2 reads `id` and `setup` from the default export; OpenCode V1 (1.18.29+)
+// calls `server()` and uses the returned hooks. The V1 function stays exported by
+// name for older entrypoints and tests.
+
+// The V2 definition stays a `type` import on purpose: the built file must import no
+// `@opencode/plugin` module at runtime, so a V1-only install keeps loading.
+const v2 = {
+	id: "opentoken",
+	setup: setupV2,
+} satisfies PluginV2.Plugin;
+
+export default {
+	...v2,
+	async server(input?: Parameters<typeof OpenTokenPlugin>[0]) {
+		return OpenTokenPlugin(
+			input ??
+				({ directory: process.cwd() } as Parameters<typeof OpenTokenPlugin>[0]),
+		);
+	},
+};
